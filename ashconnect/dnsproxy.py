@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import logging
 import socket
+import struct
 import threading
 import time
 
+import pydivert
 from dnslib import DNSRecord, QTYPE, RCODE, RR, A, AAAA
 
 from .adblock import AdblockEngine
@@ -15,16 +17,34 @@ from .db import Store
 log = logging.getLogger("ashconnect.dns")
 
 
+def build_udp_reply_raw(src_ip: str, src_port: int, dst_ip: str, dst_port: int,
+                        payload: bytes, ident: int = 0) -> bytes:
+    """Monta IP+UDP IPv4 com payload DNS (checksums zerados; o WinDivert
+    recalcula ao injetar com recalculate_checksum=True)."""
+    udp_len = 8 + len(payload)
+    total = 20 + udp_len
+    iph = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, total, ident & 0xFFFF, 0x4000, 64, 17, 0,
+        socket.inet_aton(src_ip), socket.inet_aton(dst_ip),
+    )
+    udph = struct.pack("!HHHH", src_port, dst_port, udp_len, 0)
+    return iph + udph + payload
+
+
 class DnsProxy:
     def __init__(self, cfg: Config, store: Store, upstream_ifindex: int | None = None,
-                 adblock: AdblockEngine | None = None):
+                 adblock: AdblockEngine | None = None, ap_ifindex: int | None = None):
         self.cfg = cfg
         self.store = store
         self.upstream_ifindex = upstream_ifindex
+        self.ap_ifindex = ap_ifindex
         self.adblock = adblock
         self.upstreams = cfg.upstream_dns or []
         self._udp: socket.socket | None = None
         self._tcp: socket.socket | None = None
+        self._wd: pydivert.WinDivert | None = None
+        self._wd_stop = threading.Event()
+        self._wd_thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
         self._mac_by_ip = {}
@@ -95,16 +115,35 @@ class DnsProxy:
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
+        # O ICS/SharedAccess tambem usa UDP 53 no gateway (para o proxy DNS
+        # dele) e rouba as consultas do socket.  Interceptamos com WinDivert
+        # as consultas UDP 53 geradas pelo proprio host para o gateway e
+        # respondemos diretamente (o trafego dos clientes do AP e tratado no
+        # NatEngine, que tambem chama handle_wire()).
+        try:
+            self._wd = pydivert.WinDivert(
+                f"outbound and udp and udp.DstPort == 53 and ip.DstAddr == {self.cfg.gateway}",
+                layer=pydivert.Layer.NETWORK,
+            )
+            self._wd.open()
+            self._wd_thread = threading.Thread(target=self._wd_loop, name="dns-local", daemon=True)
+            self._wd_thread.start()
+        except Exception as e:
+            log.warning("DNS: interceptador WinDivert local nao iniciou: %s", e)
+            self._wd = None
         log.info("DNS em %s:53 -> %s", self.cfg.gateway, ", ".join(self.upstreams))
 
     def stop(self) -> None:
         self._stop.set()
-        for s in (self._udp, self._tcp):
-            if s:
+        self._wd_stop.set()
+        for h in (self._udp, self._tcp, self._wd):
+            if h:
                 try:
-                    s.close()
+                    h.close()
                 except Exception:
                     pass
+        if self._wd_thread:
+            self._wd_thread.join(timeout=2)
 
     # ---------- loops ----------
     def _loop_udp(self) -> None:
@@ -128,6 +167,36 @@ class DnsProxy:
                 self._udp.sendto(reply, addr)
             except OSError:
                 pass
+
+    def handle_wire(self, data: bytes, client_ip: str) -> bytes | None:
+        """Processa uma consulta DNS capturada pelo WinDivert (cliente do AP)
+        e devolve a resposta pronta para injetar de volta."""
+        return self._handle(data, client_ip)
+
+    def _wd_loop(self) -> None:
+        """Responde consultas UDP 53 do proprio host para o gateway, que o
+        ICS (SharedAccess) intercepta em UDP 53 antes do nosso socket."""
+        while not self._wd_stop.is_set() and not self._stop.is_set():
+            try:
+                pkt = self._wd.recv()
+            except (OSError, RuntimeError):
+                break
+            try:
+                data = bytes(pkt.payload or b"")
+                src_ip = pkt.ipv4.src_addr
+                src_port = pkt.udp.src_port
+                reply = self._handle(data, src_ip)
+                if not reply:
+                    continue
+                raw = build_udp_reply_raw(self.cfg.gateway, 53, src_ip, src_port, reply)
+                out = pydivert.Packet(
+                    raw=raw, interface=pkt.interface,
+                    direction=pydivert.Direction.INBOUND,
+                    layer=pydivert.Layer.NETWORK,
+                )
+                self._wd.send(out, recalculate_checksum=True)
+            except Exception as e:
+                log.warning("erro DNS local (WinDivert): %s", e)
 
     def _loop_tcp(self) -> None:
         while not self._stop.is_set():
@@ -167,6 +236,21 @@ class DnsProxy:
         qname = str(q.qname).rstrip(".")
         qtype = QTYPE.get(q.qtype, str(q.qtype))
         mac = self._mac_by_ip.get(client_ip)
+
+        # Descoberta de resolvedor designado (DDR, RFC 9462): o Android
+        # consulta _dns.resolver.arpa para descobrir DoT/DoH do resolvedor
+        # upstream e passa a falar direto com ele, furando o adblock.  Aqui
+        # respondemos NOERROR sem respostas (NODATA) para o aparelho continuar
+        # usando o DNS classico do gateway.
+        if qname.lower() == "_dns.resolver.arpa":
+            resp = query.reply()
+            resp.header.rcode = RCODE.NOERROR
+            try:
+                self.store.add_dns(mac, client_ip, qname, qtype, "NODATA", [], 0.0)
+            except Exception as e:
+                log.warning("DNS: falha registrando DDR: %s", e)
+            log.info("DNS %s %s %s -> NODATA (DDR desabilitado)", client_ip, qname, qtype)
+            return resp.pack()
 
         # Adblock DNS-level: domínio bloqueado é respondido pelo próprio
         # hotspot (sinkhole 0.0.0.0 / :: / NODATA) antes de consultar upstream.

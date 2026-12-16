@@ -32,11 +32,15 @@ def _expected():
         saved = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         saved = {}
+    band = saved.get("band_mode") or os.environ.get("ASHCONNECT_BAND") or "speed"
+    band = "range" if str(band).strip().lower() in ("range", "2.4", "2,4", "2.4ghz", "2g", "24") else "speed"
     return (saved.get("ssid") or os.environ.get("ASHCONNECT_SSID") or "internet-01",
-            saved.get("passphrase") or os.environ.get("ASHCONNECT_PASSPHRASE") or "12345678")
+            saved.get("passphrase") or os.environ.get("ASHCONNECT_PASSPHRASE") or "12345678",
+            band)
 
 
-EXP_SSID, EXP_PASS = _expected()
+EXP_SSID, EXP_PASS, EXP_BAND = _expected()
+EXP_BAND_LABEL = "2.4 GHz" if EXP_BAND == "range" else "5 GHz"
 
 
 def check(name: str, ok: bool, detail: str = "") -> bool:
@@ -119,22 +123,28 @@ def main() -> int:
 
     after = get_json("/api/status")
     new_pid = read_pid()
-    check("novo processo no ar (PID mudou) com o mesmo SSID/senha",
+    check("novo processo no ar (PID mudou) com a mesma faixa/SSID/senha salva",
           new_pid > 0 and new_pid != old_pid and after.get("running") is True and
           after.get("ssid") == EXP_SSID and after.get("passphrase") == EXP_PASS and
+          after.get("band_mode") == EXP_BAND and after.get("band") == EXP_BAND_LABEL and
+          (isinstance(after.get("channel"), int) and
+           ((1 <= after["channel"] <= 14) if EXP_BAND == "range" else after["channel"] >= 32)) and
           after.get("started_at") not in (None, old_started),
-          f"pid {old_pid} -> {new_pid}; started_at {old_started} -> {after.get('started_at')} (reload {t_reload - t_click:.1f}s)")
+          f"pid {old_pid} -> {new_pid}; faixa={after.get('band')} canal={after.get('channel')}; started_at {old_started} -> {after.get('started_at')} (reload {t_reload - t_click:.1f}s)")
     rlog = (STATE / "restart.log").read_text(encoding="utf-8") if (STATE / "restart.log").exists() else ""
     check("trilha em state/restart.log: helper, parada do pid antigo, espera e subida",
           "helper disparado" in rlog and f"pid antigo {old_pid} encerrado=True" in rlog and
           "aguardando 12s antes de subir de novo" in rlog and "subindo novo servico" in rlog,
           f"últimas linhas: {' | '.join(rlog.strip().splitlines()[-4:])}")
     cfg = get_json("/api/config")
-    check("config em produção: salvo = ativo (ash-connect.json), padrão internet-01 / 12345678",
+    check("config em produção: salvo = ativo (ash-connect.json), faixa e padrão internet-01 / 12345678",
           cfg.get("ssid") == EXP_SSID and cfg.get("passphrase") == EXP_PASS and
-          cfg.get("active") == {"ssid": EXP_SSID, "passphrase": EXP_PASS} and
+          cfg.get("active") == {"ssid": EXP_SSID, "passphrase": EXP_PASS,
+                                "band_mode": EXP_BAND} and
+          cfg.get("band_mode") == EXP_BAND and
           cfg.get("restart_required") is False and
-          cfg.get("defaults") == {"ssid": "internet-01", "passphrase": "12345678"})
+          cfg.get("defaults") == {"ssid": "internet-01", "passphrase": "12345678"},
+          f"faixa={cfg.get('band_mode')} ativo={cfg.get('active')}")
 
     ok = sum(1 for r in results if r[1])
     print(f"TOTAL: {len(results)} testes, {ok} OK, {len(results) - ok} falhas")

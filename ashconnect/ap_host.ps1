@@ -1,15 +1,16 @@
 param(
     [string]$Ssid = "internet-01",
     [string]$Passphrase = "12345678",
+    [string]$BandMode = "speed",
     [string]$StateFile = "$env:TEMP\ashconnect_ap.state",
     [string]$StopFile = "$env:TEMP\ashconnect_ap.stop",
     [string]$LogPath = "$env:TEMP\ashconnect_ap.log"
 )
 
-# ash-connect AP host — WinRT WiFiDirectAdvertisementPublisher (legacy/autonomous GO)
-# Equivalente ao OneAPNative.dll do Connectify:
-#   Advertisement.IsAutonomousGroupOwnerEnabled = true
-#   Advertisement.LegacySettings.{IsEnabled,Ssid,Passphrase} -> Publisher.Start()
+# ash-connect AP host - Wi-Fi Direct legacy/autonomous GO.
+# O publisher e o listener WinRT rodam no WfdHost.exe (processo dedicado, thread
+# STA principal com bomba WinForms). Este script sobe o host, espera o adaptador
+# virtual ficar Up, registra ap.state e coordenado a parada pelo StopFile.
 $ErrorActionPreference = "Stop"
 
 function Log($m) {
@@ -17,16 +18,14 @@ function Log($m) {
     Add-Content -Path $LogPath -Value $line -Encoding UTF8
 }
 
-# Compila ashconnect/WfdKeeper.cs se a DLL ainda nao existir/estiver desatualizada.
-# A DLL guarda o WiFiDirectDevice criado no ConnectionRequested; sem isso o
-# Windows desassocia clientes legados 120 s depois da associacao.
-function Ensure-WfdKeeperDll {
-    $cs = Join-Path $PSScriptRoot "WfdKeeper.cs"
-    $dll = Join-Path $PSScriptRoot "WfdKeeper.dll"
-    if ((Test-Path $dll) -and ((Get-Item $dll).LastWriteTimeUtc -ge (Get-Item $cs).LastWriteTimeUtc)) {
-        return $dll
+# Compila ashconnect/WfdHost.cs -> WfdHost.exe se o binario nao existir/estiver velho.
+function Ensure-WfdHostExe {
+    $cs = Join-Path $PSScriptRoot "WfdHost.cs"
+    $exe = Join-Path $PSScriptRoot "WfdHost.exe"
+    if ((Test-Path $exe) -and ((Get-Item $exe).LastWriteTimeUtc -ge (Get-Item $cs).LastWriteTimeUtc)) {
+        return $exe
     }
-    Log "compilando WfdKeeper.dll"
+    Log "compilando WfdHost.exe"
     $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
     if (-not (Test-Path $csc)) { throw "csc.exe nao encontrado em $csc" }
     $facRoot = "C:\Program Files (x86)\Reference Assemblies\Microsoft\Framework\.NETFramework"
@@ -43,69 +42,62 @@ function Ensure-WfdKeeperDll {
         Where-Object { Test-Path $_ } |
         Select-Object -First 1
     if (-not $winmd) { throw "Windows.winmd nao encontrado em $winmdRoot" }
-    # System.Windows.Forms.dll (bomba de mensagens da thread STA do keeper) ja vem
-    # no csc.rsp padrao do csc.exe; referencia-la de novo gera CS1703 duplicado.
-    & $csc /nologo /target:library "/out:$dll" "/r:$fac\System.Runtime.dll" `
+    & $csc /nologo /target:exe "/out:$exe" "/r:$fac\System.Runtime.dll" `
         "/r:$fac\System.Runtime.InteropServices.WindowsRuntime.dll" `
         "/r:$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Runtime.WindowsRuntime.dll" `
+        "/r:$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\System.Windows.Forms.dll" `
         "/r:$winmd" $cs 2>&1 | ForEach-Object { Log ("csc: " + $_) }
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $dll)) {
-        throw "falha compilando WfdKeeper.cs (exit=$LASTEXITCODE)"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) {
+        throw "falha compilando WfdHost.cs (exit=$LASTEXITCODE)"
     }
-    return $dll
+    return $exe
 }
 
-$WfdLog = Join-Path (Split-Path -Parent $LogPath) "wfd.log"
+$stateDir = Split-Path -Parent $LogPath
+$WfdLog = Join-Path $stateDir "wfd.log"
+$WfdStatus = Join-Path $stateDir "wfd.status"
 
-Remove-Item $StopFile -ErrorAction SilentlyContinue
-Log "ap_host start ssid=$Ssid"
-
+$wfdProc = $null
 try {
-    [Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Devices.WiFiDirect.WiFiDirectAdvertisement, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Devices.WiFiDirect.WiFiDirectLegacySettings, Windows.Devices.WiFiDirect, ContentType = WindowsRuntime] | Out-Null
-    [Windows.Security.Credentials.PasswordCredential, Windows.Security.Credentials, ContentType = WindowsRuntime] | Out-Null
+    $wfdExe = Ensure-WfdHostExe
+    Remove-Item $StopFile, $WfdStatus -ErrorAction SilentlyContinue
+    Log "ap_host start ssid=$Ssid band=$BandMode"
+    $argList = @(
+        "`"$WfdLog`"", "`"$StopFile`"", "`"$WfdStatus`"",
+        "`"$Ssid`"", "`"$Passphrase`"", "`"$BandMode`""
+    )
+    $wfdProc = Start-Process -FilePath $wfdExe -ArgumentList $argList -WindowStyle Hidden -PassThru
+    Log ("wfd host iniciado pid=" + $wfdProc.Id)
 
-    $pub = New-Object Windows.Devices.WiFiDirect.WiFiDirectAdvertisementPublisher
-    $adv = $pub.Advertisement
-    $adv.IsAutonomousGroupOwnerEnabled = $true
-    $legacy = $adv.LegacySettings
-    $legacy.IsEnabled = $true
-    $legacy.Ssid = $Ssid
-
-    # PasswordCredential.Password e' System.String; SecureString virava a string
-    # literal "System.Security.SecureString" (handshake WPA2 falhava com 0x48005).
-    $pc = New-Object Windows.Security.Credentials.PasswordCredential
-    $pc.Password = [string]$Passphrase
-    $legacy.Passphrase = $pc
-    if ($legacy.Passphrase.Password -ne [string]$Passphrase) {
-        throw "passphrase nao foi aplicada corretamente"
-    }
-    Log ("passphrase aplicada (len=" + $Passphrase.Length + ")")
-
-    $pub.Start()
-    $startDeadline = (Get-Date).AddSeconds(8)
-    while ((Get-Date) -lt $startDeadline -and "$($pub.Status)" -ne "Started") {
+    $startDeadline = (Get-Date).AddSeconds(10)
+    $st = ""
+    while ((Get-Date) -lt $startDeadline) {
+        if (Test-Path $WfdStatus) {
+            try { $st = (Get-Content -Path $WfdStatus -Raw -ErrorAction Stop).Trim() } catch { $st = "" }
+        }
+        if ($st -eq "Started" -or $st -eq "Aborted") { break }
+        if ($wfdProc.HasExited) { break }
         Start-Sleep -Milliseconds 100
     }
-
-    # Liga o listener no mesmo processo do publisher, como no sample oficial
-    # WiFiDirectLegacyAP: ConnectionRequested -> WiFiDirectDevice.FromIdAsync.
-    try {
-        $wfdDll = Ensure-WfdKeeperDll
-        Add-Type -Path $wfdDll
-        [WfdKeeper]::Start($WfdLog)
-        Log "wfd keeper iniciado (log=$WfdLog)"
-    } catch {
-        Log ("ERROR wfd keeper: " + $_.Exception.Message)
+    if ($st -ne "Started") {
+        Log ("publisher falhou ao iniciar (status=" + $st + " exited=" + $wfdProc.HasExited + "); provavel radio ainda reiniciando")
+        if (-not $wfdProc.HasExited) { try { $wfdProc.Kill() } catch { } }
+        exit 2
     }
-    Start-Sleep -Milliseconds 500
-    Log ("publisher status=" + $pub.Status)
+    Log ("publisher status=" + $st)
 
     # localiza o adaptador virtual que subiu
     $deadline = (Get-Date).AddSeconds(20)
     $adapter = $null
     while ((Get-Date) -lt $deadline) {
+        if ($wfdProc.HasExited) { break }
+        if (Test-Path $WfdStatus) {
+            try { $st = (Get-Content -Path $WfdStatus -Raw -ErrorAction Stop).Trim() } catch { }
+        }
+        if ($st -eq "Aborted") {
+            Log ("ERROR: publisher abortou (status=" + $st + ")")
+            break
+        }
         $adapter = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
             Where-Object { $_.InterfaceDescription -match 'Wi-Fi Direct Virtual Adapter' -and $_.Status -eq 'Up' } |
             Select-Object -First 1
@@ -114,17 +106,24 @@ try {
     }
     if (-not $adapter) {
         Log "ERROR: adaptador virtual nao subiu"
+        if (-not $wfdProc.HasExited) {
+            try { Set-Content -Path $StopFile -Value 'stop' -Encoding ascii } catch { }
+            Start-Sleep -Milliseconds 800
+            if (-not $wfdProc.HasExited) { try { $wfdProc.Kill() } catch { } }
+        }
         exit 2
     }
 
     $state = @{
         ssid       = $Ssid
+        band_mode  = $BandMode
         ifindex    = $adapter.ifIndex
         name       = $adapter.Name
         mac        = $adapter.MacAddress
-        status     = "$($pub.Status)"
+        guid       = "$($adapter.InterfaceGuid)"
+        status     = "Started"
         started_at = (Get-Date).ToString("o")
-        pid        = $PID
+        pid        = $wfdProc.Id
     } | ConvertTo-Json
     Set-Content -Path $StateFile -Value $state -Encoding UTF8
     Log ("READY ifindex=" + $adapter.ifIndex + " if=" + $adapter.Name + " mac=" + $adapter.MacAddress)
@@ -135,21 +134,33 @@ try {
             Log "stop file detected"
             break
         }
-        if ($pub.Status -ne 'Started') {
-            Log ("status changed to " + $pub.Status)
+        if ($wfdProc.HasExited) {
+            Log ("wfd host terminou exit=" + $wfdProc.ExitCode)
+            break
+        }
+        $st = "Started"
+        if (Test-Path $WfdStatus) {
+            try { $st = (Get-Content -Path $WfdStatus -Raw -ErrorAction Stop).Trim() } catch { }
+        }
+        if ($st -ne "Started") {
+            Log ("status changed to " + $st)
         }
     }
 
-    try {
-        if ('WfdKeeper' -as [type]) { [WfdKeeper]::Shutdown() }
-    } catch { Log ("aviso wfd shutdown: " + $_.Exception.Message) }
     Log "parando publisher"
-    try { $pub.Stop() } catch { Log ("stop error: " + $_.Exception.Message) }
+    if (-not $wfdProc.HasExited) {
+        try { Set-Content -Path $StopFile -Value 'stop' -Encoding ascii } catch { }
+        $deadline = (Get-Date).AddSeconds(6)
+        while ((Get-Date) -lt $deadline -and -not $wfdProc.HasExited) { Start-Sleep -Milliseconds 150 }
+        if (-not $wfdProc.HasExited) { try { $wfdProc.Kill() } catch { } }
+    }
     Log "stopped"
-    Remove-Item $StateFile -ErrorAction SilentlyContinue
+    Remove-Item $StateFile, $WfdStatus -ErrorAction SilentlyContinue
     exit 0
 } catch {
     Log ("ERROR: " + $_.Exception.Message)
     Log ($_.ScriptStackTrace)
+    if ($wfdProc -and -not $wfdProc.HasExited) { try { $wfdProc.Kill() } catch { } }
+    Remove-Item $StateFile, $WfdStatus -ErrorAction SilentlyContinue
     exit 1
 }

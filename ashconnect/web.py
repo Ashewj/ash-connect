@@ -10,6 +10,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .adblock import AdblockEngine, normalize_domain
+from .band import BAND_OPTIONS, validate_band_mode
 from .config import (DEFAULT_PASSPHRASE, DEFAULT_SSID, Config,
                      validate_passphrase, validate_ssid)
 from .db import Store, normalize_mac
@@ -87,7 +88,7 @@ select{min-width:0}
 .modalbox{width:min(460px,100%);background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:18px 18px 16px;box-shadow:0 18px 60px #000a}
 .modalbox h3{margin:0 0 6px;font-size:16px}
 .fld{display:flex;flex-direction:column;gap:5px;margin:12px 0 0;font-size:12px;color:var(--dim)}
-.fld input{min-width:0;width:100%}
+.fld input,.fld select{min-width:0;width:100%}
 .cfgrow{display:flex;gap:10px;margin-top:14px}
 .btn.primary{background:#17324d;border-color:#2c5d8f;color:#dcecff}
 .btn.primary:hover{border-color:var(--acc);color:#fff}
@@ -195,6 +196,11 @@ select{min-width:0}
   <div class="dim" id="cfgactive" style="font-size:12px">—</div>
   <label class="fld"><span>Nome da rede (SSID)</span><input id="cfgssid" maxlength="32" autocomplete="off" spellcheck="false"></label>
   <label class="fld"><span>Senha (8 a 63 caracteres)</span><input id="cfgpass" maxlength="63" autocomplete="off" spellcheck="false"></label>
+  <label class="fld"><span>Faixa de frequência</span><select id="cfgwifiband">
+   <option value="speed">5 GHz — mais velocidade (canais altos, menor alcance)</option>
+   <option value="range">2,4 GHz — mais alcance e paredes (20 MHz, canais 1/6/11)</option>
+  </select></label>
+  <div class="dim" id="cfgbandinfo" style="font-size:12px;line-height:1.45">-</div>
   <div class="cfgrow"><button id="cfgsave" class="btn primary" type="button">Salvar</button><button id="cfgcancel" class="btn" type="button">Cancelar</button></div>
   <div id="cfgmsg" class="dim"></div>
   <div class="dim cfgnote">Fica salvo em <span class="mono" id="cfgfile">ash-connect.json</span>. O SSID/senha novos passam a valer no ar depois de reiniciar o serviço; até lá o hotspot continua com o SSID/senha atuais.</div>
@@ -356,6 +362,10 @@ async function openCfg(){
  try{
   const c=await j('/api/config');
   $('#cfgssid').value=c.ssid||'';$('#cfgpass').value=c.passphrase||'';
+  $('#cfgwifiband').value=c.band_mode||'speed';
+  const bl=(c.bands&&c.bands[c.band_mode]&&c.bands[c.band_mode].label)||c.band_mode||'speed';
+  const lv=c.live&&c.live.channel?` No ar agora: ${c.live.band||'?'}, canal ${c.live.channel}.`:'';
+  $('#cfgbandinfo').textContent=`${bl}.${lv} A troca de faixa vale no ar depois de reiniciar o serviço.`;
   $('#cfgfile').textContent=c.config_name||'ash-connect.json';
   $('#cfgactive').textContent=`No ar agora: SSID ${c.active.ssid} · senha ${c.active.passphrase}`;
   const msg=$('#cfgmsg');
@@ -370,7 +380,7 @@ async function saveCfg(){
  if(pass.length<8||pass.length>63){msg.textContent='A senha deve ter entre 8 e 63 caracteres.';msg.className='bad';return}
  $('#cfgsave').disabled=true;
  try{
-  const r=await post('/api/config',{ssid:ssid,passphrase:pass});
+  const r=await post('/api/config',{ssid:ssid,passphrase:pass,band_mode:$('#cfgwifiband').value});
   $('#cfgssid').value=r.ssid;$('#cfgpass').value=r.passphrase;
   $('#cfgactive').textContent=`No ar agora: SSID ${r.active.ssid} · senha ${r.active.passphrase}`;
   msg.textContent=r.restart_required
@@ -489,18 +499,31 @@ class _Handler(BaseHTTPRequestHandler):
                 log.exception("adblock: falha recarregando regras")
 
     def _config_payload(self, saved: Config, config_file: str | None = None) -> dict:
-        """Configuração salva x configuração ativa no serviço (SSID/senha)."""
+        """Configuração salva x configuração ativa no serviço (SSID/senha/faixa)."""
         active = self.cfg
         path = config_file or saved.config_file
+        live = {}
+        if self.state_provider is not None:
+            try:
+                st = self.state_provider() or {}
+                live = {"band": st.get("band"), "channel": st.get("channel"),
+                        "frequency_mhz": st.get("frequency_mhz")}
+            except Exception:
+                live = {}
         return {
             "ssid": saved.ssid,
             "passphrase": saved.passphrase,
+            "band_mode": saved.band_mode,
+            "bands": BAND_OPTIONS,
             "config_file": path,
             "config_name": pathlib.Path(path).name,
             "defaults": {"ssid": DEFAULT_SSID, "passphrase": DEFAULT_PASSPHRASE},
-            "active": {"ssid": active.ssid, "passphrase": active.passphrase},
+            "active": {"ssid": active.ssid, "passphrase": active.passphrase,
+                       "band_mode": active.band_mode},
+            "live": live,
             "restart_required": bool(active and (saved.ssid != active.ssid or
-                                                 saved.passphrase != active.passphrase)),
+                                                 saved.passphrase != active.passphrase or
+                                                 saved.band_mode != active.band_mode)),
         }
 
     def _device_filter(self, qs) -> tuple[str | None, str | None]:
@@ -610,13 +633,14 @@ class _Handler(BaseHTTPRequestHandler):
                 try:
                     ssid = validate_ssid(data.get("ssid", saved.ssid))
                     passphrase = validate_passphrase(data.get("passphrase", saved.passphrase))
+                    band_mode = validate_band_mode(data.get("band_mode", saved.band_mode))
                 except ValueError as e:
                     self._json({"error": str(e)}, 400)
                     return
-                saved.ssid, saved.passphrase = ssid, passphrase
+                saved.ssid, saved.passphrase, saved.band_mode = ssid, passphrase, band_mode
                 path = saved.save()
                 try:
-                    self.store.event("config", f"wifi salvo ssid={ssid}")
+                    self.store.event("config", f"wifi salvo ssid={ssid} banda={band_mode}")
                 except Exception:
                     log.exception("falha registrando evento de configuração")
                 payload = self._config_payload(Config.load(path), str(path))

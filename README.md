@@ -19,8 +19,8 @@ cliente Wi-Fi ──► AP (Wi-Fi Direct Legacy) ──► NAT próprio (WinDive
 | Recurso | Detalhe |
 |---|---|
 | AP Wi-Fi | `WiFiDirectAdvertisementPublisher` + `LegacySettings` (WinRT), SSID/senha configuráveis, gateway `192.168.137.1/24` |
-| DHCP | servidor próprio escutando **só** na interface do AP (DISCOVER/REQUEST → OFFER/ACK), pool e lease configuráveis |
-| DNS | proxy UDP/TCP em `192.168.137.1:53` com upstream automático, grava consulta, tipo, respostas e latência |
+| DHCP | servidor próprio escutando **só** na interface do AP (DISCOVER/REQUEST → OFFER/ACK), pool e lease configuráveis; responde com DNS = gateway e reinjeta a consulta no ICS/SharedAccess, descartando respostas do ICS sem a opção DNS |
+| DNS | proxy UDP/TCP em `192.168.137.1:53` com upstream automático, grava consulta, tipo, respostas e latência; consultas UDP 53 dos clientes e do host são respondidas em memória via WinDivert (o ICS/SharedAccess também ocupa UDP 53) e `_dns.resolver.arpa` recebe NODATA para manter o DNS clássico com adblock |
 | Adblock | bloqueio **DNS-level** antes do upstream (inspirado no `adhosts.txt` do Connectify): listas de anúncios/rastreadores (Connectify `adhosts.txt`, StevenBlack/hosts, AdGuard DNS filter, EasyList), regras manuais block/allow, toggle, histórico `dns` com `rcode=BLOCKED` e hits em `adblock_hits` no mesmo SQLite |
 | NAT | NAT em espaço de usuário com WinDivert (TCP/UDP/ICMP), porta pública por fluxo, contabilização de bytes por cliente. Captura tráfego local/do host no layer `NETWORK` e tráfego roteado dos clientes no layer `NETWORK_FORWARD` (o serviço habilita IP forwarding IPv4 na interface do AP) |
 | Histórico | SQLite: `clients`, `dns`, `flows`, `http`, `events` + `adblock_lists`, `adblock_rules`, `adblock_rule_sources`, `adblock_hits`, `adblock_meta` — domínio por SNI (TLS) e por `Host` (HTTP/1.x) |
@@ -40,7 +40,12 @@ cliente Wi-Fi ──► AP (Wi-Fi Direct Legacy) ──► NAT próprio (WinDive
 # configurar SSID/senha (fica salvo em ash-connect.json; padrão: internet-01 / 12345678)
 python -m ashconnect config --ssid MinhaRede --password MinhaSenha123
 python -m ashconnect config            # mostra o que está salvo
-python -m ashconnect config --reset    # volta ao padrão internet-01 / 12345678
+
+# faixa do rádio: speed (5 GHz, mais velocidade - padrão) ou range (2,4 GHz, paredes/alcance)
+python -m ashconnect config --band speed
+python -m ashconnect config --band range
+python -m ashconnect start --band range   # override temporário (não grava o JSON)
+python -m ashconnect config --reset    # volta ao padrão internet-01 / 12345678 / speed
 
 # subir tudo (AP + DHCP + DNS + NAT + painel) com o SSID/senha salvos
 python -m ashconnect start
@@ -93,6 +98,26 @@ ativo x o que está salvo e avisa quando há reinício pendente (`GET /api/confi
 As flags `--ssid/--password` do `start` continuam existindo como override temporário
 (não gravam o arquivo).
 
+A **faixa do rádio** também é persistente em `ash-connect.json` (`band_mode`) ou
+`ASHCONNECT_BAND` / `--band speed|range`:
+
+| `band_mode` | Rádio/AP | Perfil do driver (Realtek RTL8852BE) | Para quê |
+|---|---|---|---|
+| `speed` (padrão) | 5 GHz (canal 32+, ex.: 36) | `WifiProtocol_5g="58"`, `PreferBand="2"`, `WdiGOon5GHzBandSupported="1"`, `BW40MHzFor2G="1"` | mais velocidade, menos alcance/paredes |
+| `range` | 2,4 GHz (canais 1–14, ex.: 11) | `WifiProtocol_5g="0"`, `PreferBand="1"`, `WdiGOon5GHzBandSupported="0"`, `BW40MHzFor2G="0"` (20 MHz) | alcance e penetração em paredes |
+
+`ashconnect/band.py` valida/normaliza os modos (aceita aliases como `2.4`, `5g`,
+`parede`, `velocidade`) e aplica o perfil no adaptador físico **antes** de subir o
+AP (`service.py` chama `apply_band(cfg)` no `start`; só reinicia o adaptador se
+algum valor mudar). A opção aparece no modal **“Configurar Wi-Fi”** (`#cfgwifiband`),
+na CLI (`config --band`, `start --band`) e em `GET/POST /api/config`
+(`{"ssid": "...", "passphrase": "...", "band_mode": "range"}`). Como SSID/senha, a
+faixa só passa a valer no ar ao reiniciar o serviço (botão “Reiniciar”); o painel
+mostra a faixa salva x a faixa/canal real do AP (`GET /api/status` expõe
+`band_mode`, `band`, `channel` e `frequency_mhz`, lidos do AP via `wlanapi`).
+O padrão `speed` preserva o comportamento original de produção (`ash-connect.json`
+com o SSID/senha reais definidos localmente não é versionado).
+
 O botão **“Reiniciar”** (ao lado de “Configurar Wi-Fi” no cabeçalho, `#restartbtn`)
 abre uma confirmação (`#rstmodal`) e chama `POST /api/restart`; a resposta é
 `{"ok": true, "restarting": true, "helper_pid": ..., "delay": 12, "message": ...}`
@@ -113,6 +138,7 @@ controla a espera da parada).
 {
   "ssid": "MinhaRede",
   "passphrase": "MinhaSenha123",
+  "band_mode": "speed",
   "subnet": "192.168.137.0",
   "prefix": 24,
   "gateway": "192.168.137.1",
@@ -145,11 +171,12 @@ Endpoints do adblock: `GET /api/adblock`, `/api/adblock/lists`, `/api/adblock/ru
 ```
 ashconnect/
   ap.py        AP WinRT (Wi-Fi Direct Legacy) + descoberta do uplink por Find-NetRoute
-  ap_host.ps1  host PowerShell que mantém o advertisement, o listener e aplica o IP do gateway
-  WfdKeeper.cs listener Wi-Fi Direct em thread STA com bomba de mensagens: mantém o `WiFiDirectDevice` vivo e fecha o dispositivo ao desconectar (evita a queda de 120 s)
-  WfdKeeper.dll helper compilado/carregado pelo ap_host.ps1 (recompila se o .cs mudar)
-  dhcp.py      servidor DHCP (RX via WinDivert só na iface do AP, TX por socket)
-  dnsproxy.py  proxy DNS com upstream, bloqueio adblock e log em SQLite
+  ap_host.ps1  host PowerShell que mantém o advertisement, valida o AP e aplica o IP do gateway
+  WfdHost.cs   host Wi-Fi Direct em EXE .NET Framework: publisher + listener + `WiFiDirectDevice.FromIdAsync` na thread STA principal (Application.Run)
+  WfdHost.exe  host compilado, iniciado/validado pelo ap_host.ps1 (args: log, stop, status, SSID, senha, faixa)
+  band.py      perfis 2,4/5 GHz do driver Wi-Fi (Realtek RTL8852BE) e aplicação antes de subir o AP
+  dhcp.py      servidor DHCP (RX via WinDivert só na iface do AP, reinjeção no ICS e guarda que descarta respostas sem DNS)
+  dnsproxy.py  proxy DNS com upstream, bloqueio adblock, DDR/NODATA e log em SQLite
   adblock.py   listas/regras de bloqueio (Connectify/hosts/ABP/AdGuard), parser, seed e engine
   nat.py       NAT WinDivert: tradução, portas, ICMP, SNI/HTTP, contabilização
   sni.py       parsers de ClientHello (SNI) e de requisição HTTP
@@ -172,6 +199,7 @@ tools/
   test_device_ui.py    teste da tela inicial + visão por aparelho (API filtrada + browser headless)
   test_device_ui_local.py teste offline da visão por aparelho (banco/WebUI temporários + Edge)
   test_wifi_config.py  teste offline de SSID/senha persistente (padrão, CLI, API, modal + Edge)
+  test_band.py         teste offline da faixa do rádio (perfis do driver, CLI/API, modal + Edge)
   test_wifi_config_prod.py teste somente leitura do config salvo/ativo em produção
   test_restart_button.py teste offline do botão Reiniciar, endpoint e helper (CLI/API/browser + Edge)
   test_restart_prod.py teste E2E do botão Reiniciar em produção (reinicia o serviço e confere retorno/config)
@@ -191,9 +219,9 @@ docs/
 
 | Componente | Connectify (analisado) | ash-connect |
 |---|---|---|
-| AP | `OneAPNative.dll` usa `WiFiDirectAdvertisementPublisher` + `WiFiDirectLegacySettings` (SSID/passphrase), com `IsAutonomousGroupOwnerEnabled` | mesma API WinRT, mesma sequência, + `WiFiDirectConnectionListener`/`WiFiDirectDevice` (`WfdKeeper`) para manter o cliente legado |
+| AP | `OneAPNative.dll` usa `WiFiDirectAdvertisementPublisher` + `WiFiDirectLegacySettings` (SSID/passphrase), com `IsAutonomousGroupOwnerEnabled` | mesma API WinRT, mesma sequência, + `WiFiDirectConnectionListener`/`WiFiDirectDevice` (`WfdHost.exe`) na thread STA principal para manter o cliente legado |
 | NAT | engine própria (`nat.cpp`, `natcalls.cpp`, `natcontrol.cpp`) + driver `cnnctfy4.sys` (LightWeight Filter 3.2.26.1) | NAT em user space com WinDivert; sem driver extra |
-| DHCP | `ConnectifyNetServices.exe` (leases, ranges, "Active Leases") | servidor DHCP próprio, leases no SQLite |
+| DHCP | `ConnectifyNetServices.exe` (leases, ranges, "Active Leases") | servidor DHCP próprio, leases no SQLite, com DNS = gateway mesmo com o ICS ativo |
 | DNS | `ConnectifyNetServices.exe` é forwarder DNS (erros "Error forwarding UDP DNS Message") | proxy DNS próprio com log completo |
 | Adblock | DNS-level com lista `adhosts.txt` (185.812 domínios) e API `SetAdBlocking`/`ClearBlockList` | DNS-level no proxy com listas Connectify + StevenBlack + AdGuard + EasyList, regras manuais e hits no SQLite |
 | Histórico | `natstats.sqlite` (`natstats.cpp`) | `ashconnect.db` com DNS + fluxos + HTTP + bytes por cliente + hits de adblock |
@@ -223,10 +251,12 @@ Veja [docs/testes.md](docs/testes.md). Resumo do que foi provado com pacotes rea
   de WhatsApp/TikTok/YouTube/Spotify/Facebook atravessando o NAT (513 fluxos externos,
   ~78 MB recebidos; `state/test_phone_internet.txt` e §0 em [docs/testes.md](docs/testes.md)).
 - Estabilidade do AP: `WiFiDirectConnectionListener` + `WiFiDirectDevice.FromIdAsync`
-  no mesmo processo do publisher (`WfdKeeper`) mantém o cliente legado; sem isso o
-  Windows desassocia **120 s** depois da associação. Depois da correção, **0** eventos
-  WLAN `11004` em **12+ min** (antes: um a cada ~122 s), com o celular baixando 100,8 MB
-  em 229 fluxos (`state/test_wfd_keeper_stability.txt`; §10 de [docs/testes.md](docs/testes.md)).
+  no mesmo processo do publisher (`WfdHost.exe`, thread STA principal com
+  `Application.Run`) mantêm o cliente legado; sem isso o Windows desassocia **120 s**
+  depois da associação. Com a guarda DHCP (respostas do ICS sem DNS descartadas e
+  consulta reinjetada), **0** eventos WLAN `11004` por mais de 5 min após cada
+  reinício, com DNS do celular passando pelo proxy e adblock ativo; evidências em §15
+  de [docs/testes.md](docs/testes.md).
 - NAT forward layer: pacotes do celular para a internet aparecem no WinDivert apenas no
   layer `NETWORK_FORWARD` (com IP forwarding habilitado na interface do AP); o serviço
   liga isso no start e desliga no stop.
@@ -254,7 +284,13 @@ Veja [docs/testes.md](docs/testes.md). Resumo do que foi provado com pacotes rea
   pendente quando salvo ≠ ativo (`state/test_wifi_config_local.txt`: 30/30;
   `state/test_wifi_config_prod.txt`: 11/11, somente leitura); detalhes em §12 de
   [docs/testes.md](docs/testes.md).
-- Botão “Reiniciar” ao lado de “Configurar Wi-Fi”: modal de confirmação, `POST /api/restart`,
+- Faixa do rádio selecionável no modal "Configurar Wi-Fi" (`#cfgwifiband`), na CLI
+  (`--band speed|range`) e em `GET/POST /api/config`: `speed` = 5 GHz (padrão, mais
+  velocidade) e `range` = 2,4 GHz (paredes/alcance), aplicada por `band.py` com perfil
+  do driver antes de subir o AP (`state/test_band.txt`: 21/21 offline; em produção o
+  AP foi visto em 5 GHz canal 36 / 5180 MHz e 2,4 GHz canal 11 / 2462 MHz, com
+  reinício pelo painel/API em ~36 s); detalhes em §15 de [docs/testes.md](docs/testes.md).
+- Botão "Reiniciar" ao lado de "Configurar Wi-Fi": modal de confirmação, `POST /api/restart`,
   helper desanexado que para o serviço (espera até 15 s), aguarda 12 s e sobe de novo com
   o mesmo `--config`, e painel que espera o novo `started_at` e recarrega sozinho.
   Evidências: `state/test_restart_button.txt` (**17/17 OK**, offline, Edge) e
@@ -277,7 +313,9 @@ Veja [docs/testes.md](docs/testes.md). Resumo do que foi provado com pacotes rea
 - O IP do uplink é escolhido por `Find-NetRoute` para a rota padrão; se a topologia mudar
   (VPN, múltiplas rotas), ajuste `uplink_adapter_match`.
 - O piloto Wi-Fi Direct usa `WiFiDirectConnectionListener` + `WiFiDirectDevice`
-  (`WfdKeeper`) para manter o cliente legado associado: sem esse objeto o Windows
-  desassocia 120 s após a associação. O helper roda no mesmo processo do publisher e
-  a DLL é recompilada a partir de `WfdKeeper.cs` se estiver ausente/desatualizada.
-  Correção e evidências em `docs/testes.md` §10 e `state/test_wfd_keeper_stability.txt`.
+  (`WfdHost.exe`) para manter o cliente legado associado: sem esse objeto o Windows
+  desassocia 120 s após a associação. O host roda publisher, listener e
+  `FromIdAsync` na thread STA principal; o `ap_host.ps1` o inicia, valida e encerra
+  a partir de `WfdHost.cs`. A troca de banda usa perfis do driver Realtek RTL8852BE
+  e pode variar conforme o adaptador instalado. Causa raiz do timeout de 30 s no
+  DHCP/FromIdAsync e evidências em `docs/testes.md` §15.

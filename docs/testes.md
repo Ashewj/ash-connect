@@ -1067,3 +1067,100 @@ endpoint `192.168.137.1 → 192.168.137.101` e ≥4 min sem `11004`/`Disconnecte
   443, IP direto) não é inspecionado por lista de domínios. Regras cosméticas e por
   caminho/URL de EasyList/AdGuard são ignoradas no parsing e contabilizadas em
   `skipped` (ver seção 9.1).
+
+## 15. Seleção de banda, DHCP/ICS, DNS e estabilidade (16/12/2026)
+
+### 15.1 Seleção de banda 2,4/5 GHz
+
+- `ashconnect/band.py` normaliza `band_mode` (`speed`/`range` e aliases) e aplica o
+  perfil do driver Wi-Fi Realtek RTL8852BE antes de subir o AP:
+  - `range` (2,4 GHz): `WifiProtocol_5g="0"`, `PreferBand="1"`,
+    `WdiGOon5GHzBandSupported="0"`, `BW40MHzFor2G="0"` (20 MHz);
+  - `speed` (5 GHz, padrão): `WifiProtocol_5g="58"`, `PreferBand="2"`,
+    `WdiGOon5GHzBandSupported="1"`, `BW40MHzFor2G="1"`.
+- `apply_band` usa `Set-NetAdapterAdvancedProperty -NoRestart`, grava REG_SZ via
+  `New-ItemProperty -Type String` e só reinicia o adaptador quando algum valor muda;
+  aguarda o adaptador voltar a `Up`/`Disconnected` + 2,5 s (timeout 90 s) e registra
+  `waited_ms`/`adapter_status`. O canal/frequência reais são lidos por `wlanapi`
+  (`channel_info`), expostos em `GET /api/status` (`band`, `channel`,
+  `frequency_mhz`).
+- Interface: modal "Configurar Wi-Fi" (`#cfgwifiband`), CLI `config --band
+  speed|range`/`start --band ...`, env `ASHCONNECT_BAND` e `POST /api/config`
+  (`band_mode`); a faixa salva só vale após reiniciar (`restart_required`).
+- Testes offline: `tools/test_band.py` **21/21 OK** (`state/test_band.txt`).
+- Evidência em produção (`POST /api/config` + `POST /api/restart`):
+  - `speed -> range`: voltou em **39,4 s**, `band_mode=range`, `band=2.4 GHz`,
+    canal **11**, **2462 MHz**; celular reconectou (`FromIdAsync` 31 ms) e DNS do
+    `.101` fluiu (`state/test_band_prod_range.txt`);
+  - `range -> speed`: voltou em **38,8 s**, `band_mode=speed`, `band=5 GHz`, canal
+    **36**, **5180 MHz**; celular reconectou (`FromIdAsync` 28 ms) e DNS fluiu
+    (`state/test_band_prod_speed.txt`).
+
+### 15.2 Causa raiz das quedas a cada ~30 s: DHCP próprio x ICS/SharedAccess
+
+- O Windows mantém o serviço `SharedAccess`/ICS ativo na rede do AP, com DHCP próprio
+  em `192.168.137.1:67` (responde OFFER/ACK em ~4 ms, router `.1`, lease 86400, mas
+  **sem opção DNS**).
+- O `DhcpServer` capturava `ifIdx 15 inbound udp 68->67` via WinDivert e **não
+  reinjetava** o pacote no stack: o ICS nunca via DISCOVER/REQUEST, e o
+  `WiFiDirectDevice.FromIdAsync` ficava esperando DHCP até estourar **30 s**
+  (`0x800705B4`), derrubando a associação (`11004`) e repetindo o ciclo.
+- Correção em `ashconnect/dhcp.py`: o ash-connect responde pelo próprio servidor
+  (com `DNS=192.168.137.1`) e, após 2 ms, reinjeta o pacote original no stack via
+  `self._rx.send(pkt, recalculate_checksum=True)` em `finally`; o fallback de REQUEST
+  ignora `ciaddr == "0.0.0.0"`. Uma segunda alça WinDivert (`_guard`, filtro
+  `ifIdx == 15 and outbound and SrcPort == 67 and DstPort == 68`) descarta respostas
+  do ICS sem a opção DNS igual ao gateway (log `DHCP: resposta do ICS sem DNS
+  descartada`), garantindo que o celular receba DNS = `192.168.137.1`.
+- Evidências:
+  - sem DHCP próprio (`state/test_nodhcp_evidence.txt`): ICS respondeu OFFER/ACK sem
+    DNS; `FromIdAsync` completou em 29 ms, mas sem DNS do ash-connect;
+  - com reinjeção/guarda: `tools/test_dhcp.py` (elevado) confirmou OFFER/ACK com
+    `dns=192.168.137.1` (`state/test_dhcp_reinject.out`); em produção o DHCP ACK
+    do `POCO-X7-Pro` saiu com `.101`, a resposta do ICS sem DNS foi descartada e o
+    `FromIdAsync` completou em 28–85 ms, sem `11004` enquanto o serviço ficou no ar.
+
+### 15.3 DNS do celular e adblock após a guarda
+
+- O ICS/SharedAccess também ocupa UDP 53 no gateway; as consultas do host para
+  `192.168.137.1:53` não chegavam ao socket do `DnsProxy` (timeout local). Além
+  disso, o celular consultou `_dns.resolver.arpa SVCB` (DDR/RFC 9462) e recebia do
+  upstream a indicação de DoT/DoH, podendo trocar para DNS criptografado.
+- Correções:
+  - `nat.py`: consultas UDP 53 de clientes do AP para o gateway são respondidas em
+    memória por `DnsProxy.handle_wire()` e injetadas de volta via WinDivert
+    (`_handle_gateway_dns`, pacote OUTBOUND no `ap_ifindex`), sem depender do
+    socket/ICS;
+  - `dnsproxy.py`: interceptador WinDivert local (`outbound and udp and
+    udp.DstPort == 53 and ip.DstAddr == 192.168.137.1`) responde as consultas do
+    próprio host; e `_dns.resolver.arpa` devolve `NOERROR` sem respostas (NODATA),
+    registrando `NODATA` no SQLite e log `DDR desabilitado`.
+- Resultado em produção (15:18–15:25, celular real associado): **159 consultas DNS**
+  do `192.168.137.101` registradas no SQLite, incluindo blocos `ADBLOCK BLOCK` e
+  **7 hits de adblock** do celular (`s2s.adjust.com`, `app-measurement.com`,
+  `engagements.appsflyer.com`, `tps.doubleverify.com` A/HTTPS), `_dns.resolver.arpa
+  SVCB -> NODATA` após cada reconexão, e resolução local `example.com` OK /
+  `doubleclick.net -> 0.0.0.0`.
+
+### 15.4 Validações finais em produção
+
+- `tools/test_restart_prod.py`: **7/7 OK** (`state/test_restart_prod.txt`; página
+  recarregou em **50,2 s**; PID **15492 → 21492**; config
+  `ashewj`/`********`/`speed` preservada; celular reconectou em 11 s com
+  `FromIdAsync` 34 ms e DNS do `.101` voltou a fluir).
+- `tools/test_adblock_e2e.py`: **34/34 OK** (`state/test_adblock_e2e_final.txt`),
+  incluindo A/AAAA/MX, TCP, subdomínio, exceção allow, toggle e limpeza dos dados
+  sintéticos.
+- `tools/verify_internet.py 12:34:23:C5:5A:3B 192.168.137.101`: **RESULT=OK**
+  (`state/verify_internet_final.txt`).
+- `tools/test_device_ui.py`: **26/26 OK** (home com 7 cards + 1 painel; visão do
+  aparelho com 5 cards + 8 painéis recolhidos; API filtrada com DNS/fluxos/hits reais
+  do celular).
+- `tools/test_wifi_config_prod.py`: **13/13 OK** (somente leitura).
+- Estabilidade final (`state/test_stability_final.txt`): após o restart de 15:23:02
+  (serviço novo 15:23:26, celular associado 15:23:38), verificação às 15:29:53 —
+  **375,4 s** desde a associação, **0** eventos `11004` após 15:23:03, **99**
+  consultas DNS do `.101` e **7** hits de adblock do celular desde 15:23:38
+  (última consulta 15:29:51 `api.whatsapp.net`); `GET /api/status` em `speed`,
+  5 GHz, canal 36, 5180 MHz, `clients=1`. O WfdHost substitui o antigo WfdKeeper
+  (`WfdHost.exe` roda publisher, listener e `FromIdAsync` na thread STA principal).

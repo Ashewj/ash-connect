@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+from .band import DEFAULT_BAND_MODE, band_label, channel_info, validate_band_mode
 from .config import (DEFAULT_PASSPHRASE, DEFAULT_SSID, Config, STATE_DIR,
                      validate_passphrase, validate_ssid)
 from .db import Store
@@ -45,9 +46,12 @@ def cmd_start(args) -> int:
         cfg.ssid = args.ssid
     if args.password:
         cfg.passphrase = args.password
+    if getattr(args, "band", None):
+        cfg.band_mode = args.band
     try:
         cfg.ssid = validate_ssid(cfg.ssid)
         cfg.passphrase = validate_passphrase(cfg.passphrase)
+        cfg.band_mode = validate_band_mode(cfg.band_mode)
     except ValueError as e:
         print(f"ERRO: configuração de Wi-Fi inválida: {e}", file=sys.stderr)
         return 2
@@ -68,6 +72,7 @@ def cmd_config(args) -> int:
     if getattr(args, "reset", False):
         cfg.ssid = DEFAULT_SSID
         cfg.passphrase = DEFAULT_PASSPHRASE
+        cfg.band_mode = DEFAULT_BAND_MODE
         changed = True
     try:
         if getattr(args, "ssid", None) is not None:
@@ -76,8 +81,12 @@ def cmd_config(args) -> int:
         if getattr(args, "password", None) is not None:
             cfg.passphrase = validate_passphrase(args.password)
             changed = True
+        if getattr(args, "band", None) is not None:
+            cfg.band_mode = validate_band_mode(args.band)
+            changed = True
         cfg.ssid = validate_ssid(cfg.ssid)
         cfg.passphrase = validate_passphrase(cfg.passphrase)
+        cfg.band_mode = validate_band_mode(cfg.band_mode)
     except ValueError as e:
         print(f"ERRO: configuração de Wi-Fi inválida: {e}", file=sys.stderr)
         return 2
@@ -88,7 +97,8 @@ def cmd_config(args) -> int:
         print(f"arquivo : {cfg.config_file}")
     print(f"SSID    : {cfg.ssid}")
     print(f"senha   : {cfg.passphrase}")
-    print(f"padrão  : SSID={DEFAULT_SSID} senha={DEFAULT_PASSPHRASE}")
+    print(f"faixa   : {cfg.band_mode} ({band_label(cfg.band_mode)})")
+    print(f"padrão  : SSID={DEFAULT_SSID} senha={DEFAULT_PASSPHRASE} faixa={DEFAULT_BAND_MODE}")
     if changed:
         print("nota    : vale no ar ao reiniciar o serviço (python -m ashconnect stop + start).")
     return 0
@@ -188,7 +198,7 @@ def cmd_restart(args) -> int:
         return 2
     log_restart("subindo novo servico")
     ns = argparse.Namespace(config=getattr(args, "config", None), ssid=None,
-                            password=None, uplink=None, port=None)
+                            password=None, uplink=None, port=None, band=None)
     rc = cmd_start(ns)
     log_restart(f"servico anterior terminou com codigo {rc}")
     return rc
@@ -209,6 +219,9 @@ def cmd_status(args) -> int:
     print(f"servico   : {'ATIVO' if running else 'parado'}")
     if ap_state:
         print(f"AP        : SSID={ap_state.get('ssid')} ifIndex={ap_state.get('ifindex')} ({ap_state.get('name')})")
+        ch = channel_info(ap_state.get("guid"))
+        print(f"faixa     : salvo={cfg.band_mode} ({band_label(cfg.band_mode)})"
+              + (f"  no ar={ch.get('band')} canal={ch.get('channel')}" if ch.get("channel") else ""))
     print(f"gateway   : {cfg.gateway}  rede {cfg.network}")
     print(f"clientes  : {online} online agora, {len(clients)} no histórico")
     print(f"dns       : {len(store.dns_log(500))} consultas registradas (ultimas 500)")
@@ -412,6 +425,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("start", help="inicia AP + DHCP + DNS + NAT + painel")
     s.add_argument("--ssid")
     s.add_argument("--password")
+    s.add_argument("--band", choices=["range", "speed"],
+                   help="faixa do AP: range=2,4 GHz (paredes) ou speed=5 GHz (velocidade)")
     s.add_argument("--uplink", help="substring do adaptador de uplink")
     s.add_argument("--port", type=int, help="porta do painel web")
     s.set_defaults(func=cmd_start)
@@ -430,11 +445,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_restart)
 
-    s = sub.add_parser("config", help="mostra/altera SSID e senha salvos em ash-connect.json")
+    s = sub.add_parser("config", help="mostra/altera SSID, senha e faixa salvos em ash-connect.json")
     s.add_argument("--ssid", help=f"nome da rede (padrão: {DEFAULT_SSID})")
     s.add_argument("--password", help=f"senha do Wi-Fi, 8 a 63 caracteres (padrão: {DEFAULT_PASSPHRASE})")
+    s.add_argument("--band", choices=["range", "speed"],
+                   help="faixa: range=2,4 GHz (mais alcance/paredes) ou speed=5 GHz (mais velocidade)")
     s.add_argument("--reset", action="store_true",
-                   help=f"restaura o padrão ({DEFAULT_SSID} / {DEFAULT_PASSPHRASE})")
+                   help=f"restaura o padrão ({DEFAULT_SSID} / {DEFAULT_PASSPHRASE} / faixa speed)")
     s.set_defaults(func=cmd_config)
 
     s = sub.add_parser("status", help="estado atual")

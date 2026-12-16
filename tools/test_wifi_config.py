@@ -140,7 +140,24 @@ def main() -> int:
     check("Config.load lê o arquivo salvo (prioridade sobre o padrão)",
           rc == 0 and reloaded.ssid == "ashewj" and
           reloaded.passphrase == "SenhaTeste123" and
+          reloaded.band_mode == "speed" and
           reloaded.gateway == "192.168.137.1")
+    rc, out, err = run_cli(["--config", str(cfg_path), "config", "--band", "range"])
+    disk_band = json.loads(cfg_path.read_text(encoding="utf-8"))
+    check("CLI config --band range salva 2,4 GHz (paredes) preservando SSID/senha",
+          rc == 0 and disk_band.get("band_mode") == "range" and
+          disk_band.get("ssid") == "ashewj" and
+          disk_band.get("passphrase") == "SenhaTeste123" and
+          "2.4 GHz" in out and "faixa   : range" in out,
+          f"rc={rc} band={disk_band.get('band_mode')}")
+    rc, out, err = run_cli(["--config", str(cfg_path), "config"])
+    check("CLI config mostra a faixa salva e o padrão",
+          rc == 0 and "faixa   : range (2.4 GHz)" in out and
+          "faixa=speed" in out, out.strip().splitlines()[-2] if out.strip() else "")
+    rc, out, err = run_cli(["--config", str(cfg_path), "config", "--band", "speed"])
+    check("CLI config --band speed volta para 5 GHz (velocidade)",
+          rc == 0 and Config.load(cfg_path).band_mode == "speed" and
+          "5 GHz" in out)
 
     # escrita atômica preserva chaves extras do arquivo
     raw = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -159,17 +176,23 @@ def main() -> int:
     st = Store(cfg.db_path)
     st.adblock_init(True)
     active = {"running": True, "ssid": cfg.ssid, "passphrase": cfg.passphrase,
-              "gateway": "192.168.137.1", "clients": 0}
+              "gateway": "192.168.137.1", "clients": 0,
+              "band": "5 GHz", "channel": 36, "frequency_mhz": 5180}
     ui = WebUI(cfg, st, lambda self=None: active, None)
     ui.start()
     try:
         status_code, c = http_json("/api/config")
-        check("API GET /api/config traz salvo, ativo e padrão",
+        check("API GET /api/config traz salvo, ativo, padrão e faixas",
               status_code == 200 and c.get("ssid") == "ashewj" and
               c.get("passphrase") == "SenhaTeste123" and
-              c.get("active") == {"ssid": "ashewj", "passphrase": "SenhaTeste123"} and
+              c.get("band_mode") == "speed" and
+              c.get("active") == {"ssid": "ashewj", "passphrase": "SenhaTeste123",
+                                  "band_mode": "speed"} and
               c.get("restart_required") is False and
-              c.get("defaults") == {"ssid": "internet-01", "passphrase": "12345678"},
+              c.get("defaults") == {"ssid": "internet-01", "passphrase": "12345678"} and
+              set((c.get("bands") or {}).keys()) == {"range", "speed"} and
+              c.get("live", {}).get("band") == "5 GHz" and
+              c.get("live", {}).get("channel") == 36,
               f"salvo={c.get('ssid')} ativo={c.get('active')} restart={c.get('restart_required')}")
 
         status_code, c = http_json("/api/config", "POST",
@@ -193,6 +216,28 @@ def main() -> int:
         check("API POST /api/config voltando para ashewj / SenhaTeste123 zera restart_required",
               status_code == 200 and c.get("restart_required") is False and
               json.loads(cfg_path.read_text(encoding="utf-8")).get("ssid") == "ashewj")
+
+        status_code, c = http_json("/api/config", "POST", {"band_mode": "range"})
+        disk = json.loads(cfg_path.read_text(encoding="utf-8"))
+        check("API POST /api/config muda só a faixa para range (2,4 GHz) e pede reinício",
+              status_code == 200 and c.get("band_mode") == "range" and
+              c.get("restart_required") is True and
+              c.get("active", {}).get("band_mode") == "speed" and
+              c.get("active", {}).get("ssid") == "ashewj" and
+              disk.get("band_mode") == "range" and disk.get("ssid") == "ashewj" and
+              disk.get("passphrase") == "SenhaTeste123",
+              f"salvo={c.get('band_mode')} ativo={c.get('active')}")
+        status_code, c = http_json("/api/config", "POST", {"band_mode": "speed"})
+        check("API POST /api/config voltando a faixa para speed zera restart_required",
+              status_code == 200 and c.get("band_mode") == "speed" and
+              c.get("restart_required") is False and
+              Config.load(cfg_path).band_mode == "speed")
+        status_code, c = http_json("/api/config", "POST", {"band_mode": "turbo"})
+        check("API POST /api/config rejeita faixa inválida (400) sem alterar o arquivo",
+              status_code == 400 and "faixa" in str(c.get("error")) and
+              Config.load(cfg_path).band_mode == "speed",
+              str(c.get("error")))
+
         status_code, c = http_json("/api/config", "POST",
                                    {"ssid": "ashewj", "passphrase": "123"})
         check("API POST /api/config rejeita senha curta (400) sem alterar o arquivo",
@@ -207,6 +252,7 @@ def main() -> int:
         cfg_evs = [e for e in evs if e.get("kind") == "config"]
         check("evento de config registrado sem vazar a senha",
               any("wifi salvo ssid=ashewj" in e.get("message", "") for e in cfg_evs) and
+              any("banda=range" in e.get("message", "") for e in cfg_evs) and
               all("SenhaTeste123" not in e.get("message", "") and
                   "12345678" not in e.get("message", "") for e in cfg_evs),
               f"{len(cfg_evs)} evento(s)")
@@ -232,13 +278,17 @@ def main() -> int:
                       not page.is_visible("#cfgmodal"))
                 page.click("#cfgbtn")
                 page.wait_for_selector("#cfgmodal:not(.hidden)")
-                check("browser: modal abre com os valores salvos e o ativo",
+                check("browser: modal abre com os valores salvos, o ativo e a faixa",
                       page.input_value("#cfgssid") == "ashewj" and
                       page.input_value("#cfgpass") == "SenhaTeste123" and
+                      page.input_value("#cfgwifiband") == "speed" and
+                      "5 GHz" in page.inner_text("#cfgbandinfo") and
+                      "canal 36" in page.inner_text("#cfgbandinfo") and
+                      page.locator("#cfgwifiband option").count() == 2 and
                       page.inner_text("#cfgfile") == "ash-connect.json" and
                       "ashewj" in page.inner_text("#cfgactive") and
                       page.inner_text("#cfgmsg").strip() == "",
-                      f"ssid={page.input_value('#cfgssid')}")
+                      f"ssid={page.input_value('#cfgssid')} faixa={page.input_value('#cfgwifiband')}")
                 check("browser: foco vai para o campo SSID", page.evaluate(
                     "document.activeElement && document.activeElement.id") == "cfgssid")
                 page.fill("#cfgssid", "internet-01")
@@ -251,14 +301,17 @@ def main() -> int:
                       json.loads(cfg_path.read_text(encoding="utf-8"))["passphrase"] == "SenhaTeste123")
                 page.fill("#cfgssid", "internet-01")
                 page.fill("#cfgpass", "12345678")
+                page.select_option("#cfgwifiband", "range")
                 page.click("#cfgsave")
                 page.wait_for_selector("#cfgmsg.ok", timeout=5000)
                 msg = page.inner_text("#cfgmsg")
-                check("browser: salvar grava no arquivo e avisa que só vale após reiniciar",
+                disk_browser = json.loads(cfg_path.read_text(encoding="utf-8"))
+                check("browser: salvar grava SSID/senha/faixa e avisa que só vale após reiniciar",
                       "Salvo em ash-connect.json" in msg and "reinicie o serviço" in msg and
                       "SSID ashewj" in msg and
-                      json.loads(cfg_path.read_text(encoding="utf-8"))["ssid"] == "internet-01" and
-                      json.loads(cfg_path.read_text(encoding="utf-8"))["passphrase"] == "12345678",
+                      disk_browser["ssid"] == "internet-01" and
+                      disk_browser["passphrase"] == "12345678" and
+                      disk_browser["band_mode"] == "range",
                       msg)
                 check("browser: card SSID da home continua mostrando o SSID ativo (ashewj)",
                       page.inner_text("#ssid").strip() == "ashewj",
@@ -271,20 +324,23 @@ def main() -> int:
                 page.wait_for_timeout(300)
                 page.click("#cfgbtn")
                 page.wait_for_selector("#cfgmodal:not(.hidden)")
-                check("browser: recarregar mostra o config salvo (internet-01 / 12345678) e aviso de reinício",
+                check("browser: recarregar mostra config salvo (internet-01 / 12345678 / range) e aviso",
                       page.input_value("#cfgssid") == "internet-01" and
                       page.input_value("#cfgpass") == "12345678" and
+                      page.input_value("#cfgwifiband") == "range" and
                       "reinício" in page.inner_text("#cfgmsg"),
-                      f"ssid={page.input_value('#cfgssid')} msg={page.inner_text('#cfgmsg')}")
+                      f"ssid={page.input_value('#cfgssid')} faixa={page.input_value('#cfgwifiband')} msg={page.inner_text('#cfgmsg')}")
                 page.fill("#cfgssid", "ashewj")
                 page.fill("#cfgpass", "SenhaTeste123")
+                page.select_option("#cfgwifiband", "speed")
                 page.click("#cfgsave")
                 page.wait_for_function(
                     "document.querySelector('#cfgmsg').textContent.includes('já está valendo')",
                     timeout=5000)
-                check("browser: salvar ashewj / SenhaTeste123 (igual ao ativo) confirma sem reinício",
+                check("browser: salvar ashewj / SenhaTeste123 / speed (igual ao ativo) confirma sem reinício",
                       json.loads(cfg_path.read_text(encoding="utf-8"))["ssid"] == "ashewj" and
                       json.loads(cfg_path.read_text(encoding="utf-8"))["passphrase"] == "SenhaTeste123" and
+                      json.loads(cfg_path.read_text(encoding="utf-8"))["band_mode"] == "speed" and
                       "já está valendo no ar" in page.inner_text("#cfgmsg"),
                       page.inner_text("#cfgmsg"))
                 page.click("#cfgcancel")

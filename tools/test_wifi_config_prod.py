@@ -31,11 +31,15 @@ def _expected():
         saved = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         saved = {}
+    band = saved.get("band_mode") or os.environ.get("ASHCONNECT_BAND") or "speed"
+    band = "range" if str(band).strip().lower() in ("range", "2.4", "2,4", "2.4ghz", "2g", "24") else "speed"
     return (saved.get("ssid") or os.environ.get("ASHCONNECT_SSID") or "internet-01",
-            saved.get("passphrase") or os.environ.get("ASHCONNECT_PASSPHRASE") or "12345678")
+            saved.get("passphrase") or os.environ.get("ASHCONNECT_PASSPHRASE") or "12345678",
+            band)
 
 
-EXP_SSID, EXP_PASS = _expected()
+EXP_SSID, EXP_PASS, EXP_BAND = _expected()
+EXP_BAND_LABEL = "2.4 GHz" if EXP_BAND == "range" else "5 GHz"
 
 results: list[tuple[str, bool, str]] = []
 
@@ -73,9 +77,20 @@ def main() -> int:
           c.get("ssid") == EXP_SSID and c.get("passphrase") == EXP_PASS,
           f"ssid={c.get('ssid')!r} senha={'ok' if c.get('passphrase') == EXP_PASS else 'diferente'}")
     check("config ativo é o mesmo do salvo (sem reinício pendente)",
-          c.get("active") == {"ssid": c.get("ssid"), "passphrase": c.get("passphrase")} and
-          c.get("restart_required") is False,
-          f"active={c.get('active')} restart_required={c.get('restart_required')}")
+          c.get("active") == {"ssid": c.get("ssid"), "passphrase": c.get("passphrase"),
+                              "band_mode": c.get("band_mode")} and
+          c.get("band_mode") == EXP_BAND and c.get("restart_required") is False,
+          f"active={c.get('active')} band={c.get('band_mode')} restart_required={c.get('restart_required')}")
+    bands = c.get("bands") or {}
+    check("faixas disponíveis no painel: range (2,4 GHz paredes) e speed (5 GHz velocidade)",
+          set(bands.keys()) == {"range", "speed"} and
+          "2,4 GHz" in bands.get("range", {}).get("label", "") and
+          "paredes" in (bands.get("range", {}).get("label", "") +
+                        bands.get("range", {}).get("detail", "")).lower() and
+          "5 GHz" in bands.get("speed", {}).get("label", "") and
+          "velocidade" in (bands.get("speed", {}).get("label", "") +
+                           bands.get("speed", {}).get("detail", "")).lower(),
+          f"bandas={sorted(bands)}")
     check("padrão de fábrica exposto: internet-01 / 12345678",
           c.get("defaults") == {"ssid": "internet-01", "passphrase": "12345678"},
           str(c.get("defaults")))
@@ -88,14 +103,23 @@ def main() -> int:
             on_disk = {}
     check("ash-connect.json existe no disco com o SSID/senha esperados",
           path.name == "ash-connect.json" and on_disk.get("ssid") == EXP_SSID and
-          on_disk.get("passphrase") == EXP_PASS,
-          f"{path}")
+          on_disk.get("passphrase") == EXP_PASS and
+          (on_disk.get("band_mode") or "speed") == EXP_BAND,
+          f"{path} band_mode={on_disk.get('band_mode')}")
     st_code, status = http("/api/status")
     check("serviço no ar com o SSID/senha ativos e interface do AP",
           st_code == 200 and status.get("running") is True and
           status.get("ssid") == EXP_SSID and status.get("passphrase") == EXP_PASS and
           isinstance(status.get("ap_ifindex"), int),
           f"ssid={status.get('ssid')} ifIndex={status.get('ap_ifindex')}")
+    ch = status.get("channel")
+    ch_ok = isinstance(ch, int) and ((1 <= ch <= 14) if EXP_BAND == "range" else ch >= 32)
+    check("faixa real do AP no ar bate com a faixa salva (canal e frequência)",
+          status.get("band_mode") == EXP_BAND and
+          status.get("band") == EXP_BAND_LABEL and ch_ok and
+          isinstance(status.get("frequency_mhz"), int),
+          f"faixa={status.get('band')} canal={ch} freq={status.get('frequency_mhz')} "
+          f"(salvo={EXP_BAND}, esperado={EXP_BAND_LABEL})")
 
     exe = browser_path()
     if not exe:
@@ -119,12 +143,14 @@ def main() -> int:
                       f"ssid_card={page.inner_text('#ssid').strip()}")
                 page.click("#cfgbtn")
                 page.wait_for_selector("#cfgmodal:not(.hidden)")
-                check("browser: modal abre com o SSID/senha salvos",
+                check("browser: modal abre com o SSID/senha salvos e a faixa salva",
                       page.input_value("#cfgssid") == EXP_SSID and
                       page.input_value("#cfgpass") == EXP_PASS and
+                      page.input_value("#cfgwifiband") == EXP_BAND and
+                      "No ar agora" in page.inner_text("#cfgbandinfo") and
                       page.inner_text("#cfgfile") == "ash-connect.json" and
                       EXP_SSID in page.inner_text("#cfgactive"),
-                      f"ssid={page.input_value('#cfgssid')} arquivo={page.inner_text('#cfgfile')}")
+                      f"ssid={page.input_value('#cfgssid')} faixa={page.input_value('#cfgwifiband')} arquivo={page.inner_text('#cfgfile')}")
                 check("browser: sem aviso de reinício (salvo = ativo)",
                       page.inner_text("#cfgmsg").strip() == "",
                       repr(page.inner_text("#cfgmsg")))

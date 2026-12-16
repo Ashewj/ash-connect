@@ -48,18 +48,57 @@ class AccessPoint:
         st = self.state()
         return bool(st and st.get("ifindex"))
 
+    def channel_info(self) -> dict:
+        """Canal/banda reais do AP (via wlanapi na interface virtual Wi-Fi Direct)."""
+        from .band import channel_info
+        st = self.state() or {}
+        return channel_info(st.get("guid"))
+
     # ---------- start ----------
+    def _kill_host(self) -> None:
+        """Encerra o ap_host.ps1 desta instancia/órfãos que ainda estejam rodando."""
+        try:
+            if self.proc and self.proc.poll() is None:
+                self.stop_file.write_text("stop", encoding="utf-8")
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+        except Exception:
+            pass
+        self.discover_and_stop_stale()
+        self.state_file.unlink(missing_ok=True)
+        self.stop_file.unlink(missing_ok=True)
+
     def start(self) -> dict:
         self.discover_and_stop_stale()
         self.state_file.unlink(missing_ok=True)
         self.stop_file.unlink(missing_ok=True)
         if self.log_file.exists():
             self.log_file.unlink()
+        attempts = 3
+        last_err: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._start_once(attempt)
+            except RuntimeError as e:
+                last_err = e
+                self._kill_host()
+                if attempt >= attempts:
+                    break
+                first = (str(e).strip().splitlines() or [""])[0]
+                log.warning("tentativa %s/%s de subir o AP falhou (%s); retentando em 3s",
+                            attempt, attempts, first)
+                time.sleep(3.0)
+        raise last_err if last_err else RuntimeError("o AP nao subiu")
+
+    def _start_once(self, attempt: int = 1) -> dict:
         cmd = [
             "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", str(HERE / "ap_host.ps1"),
             "-Ssid", self.cfg.ssid,
             "-Passphrase", self.cfg.passphrase,
+            "-BandMode", self.cfg.band_mode,
             "-StateFile", str(self.state_file),
             "-StopFile", str(self.stop_file),
             "-LogPath", str(self.log_file),
@@ -72,8 +111,8 @@ class AccessPoint:
                 self.ifindex = int(st["ifindex"])
                 self.adapter = st.get("name")
                 self.ensure_ip(self.ifindex)
-                log.info("AP no ar: SSID=%s ifIndex=%s (%s)", self.cfg.ssid,
-                         self.ifindex, self.adapter)
+                log.info("AP no ar: SSID=%s ifIndex=%s (%s) [tentativa %s]",
+                         self.cfg.ssid, self.ifindex, self.adapter, attempt)
                 return st
             if self.proc.poll() is not None:
                 break
@@ -83,7 +122,7 @@ class AccessPoint:
             tail = self.log_file.read_text(encoding="utf-8", errors="replace")[-800:]
         except Exception:
             pass
-        raise RuntimeError(f"o AP nao subiu (timeout={self.cfg.ap_timeout}s). Log:\n{tail}")
+        raise RuntimeError(f"o AP nao subiu (tentativa {attempt}, timeout={self.cfg.ap_timeout}s). Log:\n{tail}")
 
     # ---------- stop ----------
     def stop(self) -> None:
@@ -120,12 +159,11 @@ class AccessPoint:
 
     # ---------- util ----------
     def discover_and_stop_stale(self) -> None:
-        """Encerra um ap_host.ps1 antigo que ainda esteja rodando."""
+        """Encerra ap_host.ps1 / WfdHost.exe antigos que ainda estejam rodando."""
         try:
             out = subprocess.run(
                 ["powershell", "-NoProfile", "-Command",
-                 "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | "
-                 "Where-Object { $_.CommandLine -match 'ap_host.ps1' } | "
+                 "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'WfdHost.exe' -or ($_.Name -eq 'powershell.exe' -and $_.CommandLine -match 'ap_host.ps1') } | "
                  "ForEach-Object { $_.ProcessId }"],
                 capture_output=True, text=True, timeout=20, creationflags=_no_window(),
             ).stdout

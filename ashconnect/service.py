@@ -10,6 +10,7 @@ import time
 
 from .adblock import AdblockEngine, seed_bundled_lists
 from .ap import AccessPoint, find_uplink
+from .band import apply_band
 from .config import Config, STATE_DIR
 from .db import Store
 from .dhcp import DhcpServer
@@ -48,6 +49,7 @@ class Service:
         self.portal: PortalServer | None = None
         self.web: WebUI | None = None
         self.uplink: dict | None = None
+        self.band_live: dict = {}
         self._stop = threading.Event()
 
     # ---------- status ----------
@@ -57,6 +59,10 @@ class Service:
             "running": self._is_running(),
             "ssid": self.cfg.ssid,
             "passphrase": self.cfg.passphrase,
+            "band_mode": self.cfg.band_mode,
+            "band": self.band_live.get("band"),
+            "channel": self.band_live.get("channel"),
+            "frequency_mhz": self.band_live.get("frequency_mhz"),
             "gateway": self.cfg.gateway,
             "subnet": self.cfg.network,
             "public_ip": (self.uplink or {}).get("ip"),
@@ -95,8 +101,20 @@ class Service:
         log.info("uplink: %s (%s) ip=%s ifIndex=%s", self.uplink["desc"],
                  self.uplink["name"], self.uplink["ip"], self.uplink["ifindex"])
 
+        # Ajusta o rádio físico para a faixa escolhida (2,4 GHz paredes ou 5 GHz velocidade)
+        # antes de subir o publisher; só reinicia o adaptador se algo mudou.
+        try:
+            apply_band(self.cfg)
+        except Exception as e:
+            log.warning("banda: falha aplicando modo %s: %s", self.cfg.band_mode, e)
+
         self.ap.start()
         assert self.ap.ifindex
+        self.band_live = self.ap.channel_info()
+        log.info("AP banda alvo=%s -> banda real=%s canal=%s (%s MHz)",
+                 self.cfg.band_mode, self.band_live.get("band") or "?",
+                 self.band_live.get("channel") or "?",
+                 self.band_live.get("frequency_mhz") or "?")
 
         # libera DNS/painel/ICMP do gateway para os clientes (o firewall
         # bloqueava o trafego INBOUND reinjetado pelo WinDivert na interface do AP)
@@ -114,7 +132,8 @@ class Service:
         self.dhcp.start()
 
         self.dns = DnsProxy(self.cfg, self.store, int(self.uplink["ifindex"]),
-                            adblock=self.adblock)
+                            adblock=self.adblock, ap_ifindex=self.ap.ifindex)
+        self.nat.dns_udp_handler = self.dns.handle_wire
         self.dns.start()
 
         self.web = WebUI(self.cfg, self.store, self.status, self.adblock)
@@ -138,6 +157,10 @@ class Service:
         print(f"  ash-connect no ar")
         print(f"  SSID      : {self.cfg.ssid}")
         print(f"  Senha     : {self.cfg.passphrase}")
+        band_line = f"  Faixa     : {self.cfg.band_mode} ({self.cfg.band_info['label']})"
+        if self.band_live.get("channel"):
+            band_line += f" -> canal {self.band_live['channel']} ({self.band_live.get('band') or '?'})"
+        print(band_line)
         print(f"  Gateway   : {self.cfg.gateway}  ({self.cfg.network})")
         print(f"  Uplink    : {self.uplink['ip']} ({self.uplink['desc']})")
         print(f"  Painel    : http://{self.cfg.gateway}:{self.cfg.web_port}")

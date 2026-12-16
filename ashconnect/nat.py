@@ -27,6 +27,7 @@ import pydivert
 from . import sni
 from .config import Config
 from .db import Store
+from .dnsproxy import build_udp_reply_raw
 
 log = logging.getLogger("ashconnect.nat")
 
@@ -182,6 +183,8 @@ class NatEngine:
         self._threads: list[threading.Thread] = []
         self._public_net = ipaddress.IPv4Network(self.cfg.network, strict=False)
         self.mac_by_ip: dict[str, str] = {}
+        # callback (payload, client_ip) -> resposta DNS; configurado pelo Service
+        self.dns_udp_handler = None
         self._local_addrs: set[str] = set()
         self._local_ifindex: dict[str, int] = {}
         self._refresh_local()
@@ -371,6 +374,14 @@ class NatEngine:
     def _handle_client(self, pkt) -> None:
         ip = pkt.ipv4
         src, dst = ip.src_addr, ip.dst_addr
+        # DNS UDP para o gateway: respondido pelo DnsProxy em memoria.  O
+        # ICS/SharedAccess tambem escuta UDP 53 no gateway e roubaria as
+        # consultas do socket; entregar direto pelo WinDivert garante que o
+        # DNS classico do ash-connect (com adblock) responda.
+        if (pkt.udp is not None and dst == self.cfg.gateway
+                and pkt.udp.dst_port == 53 and pkt.udp.src_port != 53):
+            self._handle_gateway_dns(pkt)
+            return
         # tráfego para a própria rede/roteador não é NATeado
         if self._local(dst) or self._is_multicast(dst):
             self._pass(pkt)
@@ -399,6 +410,37 @@ class NatEngine:
                 self._pass(pkt)
         else:
             self._pass(pkt)
+
+    def _handle_gateway_dns(self, pkt) -> None:
+        handler = self.dns_udp_handler
+        if handler is None:
+            self._pass(pkt)
+            return
+        data = bytes(pkt.payload or b"")
+        client_ip = pkt.ipv4.src_addr
+        client_port = pkt.udp.src_port
+
+        def work() -> None:
+            try:
+                reply = handler(data, client_ip)
+            except Exception as e:
+                log.debug("erro DNS do cliente %s: %s", client_ip, e)
+                return
+            if not reply:
+                return
+            try:
+                raw = build_udp_reply_raw(self.cfg.gateway, 53, client_ip,
+                                          client_port, reply)
+                out = pydivert.Packet(
+                    raw=raw, interface=(self.ap_ifindex, 0),
+                    direction=pydivert.Direction.OUTBOUND,
+                    layer=pydivert.Layer.NETWORK,
+                )
+                self._ap.send(out, recalculate_checksum=True)
+            except Exception as e:
+                log.warning("erro enviando resposta DNS para %s: %s", client_ip, e)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _nat_out(self, pkt, proto: str, src: str, sport: int, dst: str, dport: int) -> None:
         key = (proto, src, sport, dst, dport)

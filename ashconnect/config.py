@@ -10,6 +10,8 @@ import os
 import pathlib
 from dataclasses import dataclass, asdict, field
 
+from .band import BAND_OPTIONS, DEFAULT_BAND_MODE, validate_band_mode
+
 PROJECT_DIR = pathlib.Path(__file__).resolve().parent.parent
 STATE_DIR = PROJECT_DIR / "state"
 STATE_DIR.mkdir(exist_ok=True)
@@ -19,6 +21,7 @@ CONFIG_FILE = PROJECT_DIR / "ash-connect.json"
 # O que fica salvo em ash-connect.json (editável pelo painel/CLI) tem prioridade.
 DEFAULT_SSID = "internet-01"
 DEFAULT_PASSPHRASE = "12345678"
+DEFAULT_BAND = DEFAULT_BAND_MODE
 
 
 def _as_bool(value) -> bool:
@@ -55,6 +58,8 @@ def validate_passphrase(value) -> str:
 DEFAULTS = {
     "ssid": DEFAULT_SSID,
     "passphrase": DEFAULT_PASSPHRASE,
+    # faixa de operação do AP: "range" = 2,4 GHz (paredes/alcance), "speed" = 5 GHz (velocidade)
+    "band_mode": DEFAULT_BAND,
     # faixa padrão do ICS/Connectify: 192.168.137.0/24
     "subnet": "192.168.137.0",
     "prefix": 24,
@@ -83,6 +88,7 @@ DEFAULTS = {
 class Config:
     ssid: str = DEFAULTS["ssid"]
     passphrase: str = DEFAULTS["passphrase"]
+    band_mode: str = DEFAULTS["band_mode"]
     subnet: str = DEFAULTS["subnet"]
     prefix: int = DEFAULTS["prefix"]
     gateway: str = DEFAULTS["gateway"]
@@ -116,6 +122,7 @@ class Config:
         env_map = {
             "ASHCONNECT_SSID": ("ssid", str),
             "ASHCONNECT_PASSPHRASE": ("passphrase", str),
+            "ASHCONNECT_BAND": ("band_mode", validate_band_mode),
             "ASHCONNECT_UPLINK": ("uplink_adapter_match", str),
             "ASHCONNECT_AP": ("ap_adapter_match", str),
             "ASHCONNECT_DB": ("db_path", str),
@@ -125,9 +132,21 @@ class Config:
         }
         for k, (attr, conv) in env_map.items():
             if os.environ.get(k):
-                data[attr] = conv(os.environ[k])
+                try:
+                    data[attr] = conv(os.environ[k])
+                except ValueError:
+                    pass
+        try:
+            data["band_mode"] = validate_band_mode(data.get("band_mode", DEFAULT_BAND))
+        except ValueError:
+            data["band_mode"] = DEFAULT_BAND
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__ and k != "config_file"}
         return cls(config_file=str(target), **known)
+
+    @property
+    def band_info(self) -> dict:
+        """Metadados da faixa salva (rótulo/detalhe para painel/CLI)."""
+        return BAND_OPTIONS.get(self.band_mode, BAND_OPTIONS[DEFAULT_BAND])
 
     def to_dict(self) -> dict:
         data = asdict(self)

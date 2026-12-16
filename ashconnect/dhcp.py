@@ -68,10 +68,21 @@ class DhcpServer:
             f"ifIdx == {ap_ifindex} and inbound and udp and "
             f"udp.SrcPort == 68 and udp.DstPort == 67"
         )
+        # Respostas DHCP que saem do AP (servidor -> cliente). O Windows/ICS
+        # tambem responde ao DISCOVER/REQUEST reinjetado, mas sem a opcao DNS.
+        # Descartamos as respostas sem DNS para o cliente ficar somente com a
+        # nossa (que aponta DNS = gateway, necessario para o adblock).
+        self._filter_guard = (
+            f"ifIdx == {ap_ifindex} and outbound and udp and "
+            f"udp.SrcPort == 67 and udp.DstPort == 68"
+        )
         self._rx: pydivert.WinDivert | None = None
         self._tx: pydivert.WinDivert | None = None
+        self._guard: pydivert.WinDivert | None = None
         self._stop = threading.Event()
+        self._guard_stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._guard_thread: threading.Thread | None = None
         self.leases: dict[str, str] = {}
         self.lease_expiry: dict[str, float] = {}
         self._lock = threading.RLock()
@@ -103,22 +114,29 @@ class DhcpServer:
     def start(self) -> None:
         self._rx = pydivert.WinDivert(self._filter)
         self._rx.open()
+        self._guard = pydivert.WinDivert(self._filter_guard)
+        self._guard.open()
         # TX por socket UDP: o Windows envia o broadcast pela interface dona do IP
         # de origem (o AP), e assim o pacote entra no fio como um pacote normal.
         self._tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._tx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._tx.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self._tx.bind((self.cfg.gateway, 67))
+        self._guard_thread = threading.Thread(target=self._guard_loop, name="dhcp-guard", daemon=True)
+        self._guard_thread.start()
         self._thread = threading.Thread(target=self._run, name="dhcp", daemon=True)
         self._thread.start()
-        log.info("DHCP no AP (ifIndex=%s, pool %s-%s)",
+        log.info("DHCP no AP (ifIndex=%s, pool %s-%s, respostas sem DNS do ICS descartadas)",
                  self.ap_ifindex, self.cfg.pool_start, self.cfg.pool_end)
 
     def stop(self) -> None:
         self._stop.set()
+        self._guard_stop.set()
         if self._thread:
             self._thread.join(timeout=3)
-        for h in (self._rx, self._tx):
+        if self._guard_thread:
+            self._guard_thread.join(timeout=3)
+        for h in (self._rx, self._guard, self._tx):
             if h:
                 try:
                     h.close()
@@ -200,8 +218,62 @@ class DhcpServer:
             "requested": socket.inet_ntoa(opts[OPT_REQUESTED_IP]) if OPT_REQUESTED_IP in opts else None,
         }
 
+    # ---------- guarda das respostas do DHCP do Windows ----------
+    def _has_our_dns(self, data: bytes) -> bool:
+        """True se o payload DHCP contem a opcao DNS apontando para o gateway."""
+        if len(data) < 240 or data[236:240] != MAGIC:
+            return False
+        i = 240
+        while i < len(data):
+            code = data[i]
+            if code == 0:
+                i += 1
+                continue
+            if code == 255 or i + 1 >= len(data):
+                break
+            ln = data[i + 1]
+            val = data[i + 2:i + 2 + ln]
+            if code == OPT_DNS and val == _ip(self.cfg.gateway):
+                return True
+            i += 2 + ln
+        return False
+
+    def _guard_loop(self) -> None:
+        dropped = 0
+        while not self._stop.is_set() and not self._guard_stop.is_set():
+            try:
+                pkt = self._guard.recv()
+            except (OSError, RuntimeError):
+                break
+            try:
+                payload = bytes(pkt.payload or b"")
+                if self._has_our_dns(payload):
+                    # nossa resposta (com DNS = gateway): segue para o cliente
+                    self._guard.send(pkt, recalculate_checksum=True)
+                else:
+                    # resposta do ICS/WFD sem DNS: descarta; o ICS ja processou
+                    # o pedido (foi reinjetado) e o FromIdAsync conclui, mas o
+                    # cliente so recebe a resposta com DNS do ash-connect.
+                    dropped += 1
+                    if dropped <= 5 or dropped % 20 == 0:
+                        log.info("DHCP: resposta do ICS sem DNS descartada (total=%d)", dropped)
+            except Exception as e:
+                log.warning("erro na guarda DHCP: %s", e)
+                try:
+                    self._guard.send(pkt, recalculate_checksum=True)
+                except Exception:
+                    pass
+
     # ---------- loop ----------
     def _run(self) -> None:
+        # O WinDivert em modo intercept retem o pacote ate ser reinjetado.
+        # O Windows (SharedAccess/ICS) tambem tem um servidor DHCP no AP e o
+        # WiFiDirectDevice.FromIdAsync so conclui depois que ESSE servidor ve o
+        # DISCOVER/REQUEST do cliente. Por isso respondemos primeiro (com DNS =
+        # gateway, para o adblock) e logo em seguida reinjetamos o pacote
+        # original no stack para o DHCP do Windows processar e concluir o
+        # handshake do Wi-Fi Direct. Sem a reinjecao o FromIdAsync expira em
+        # 30 s (0x800705B4) e o cliente cai.
         while not self._stop.is_set():
             try:
                 pkt = self._rx.recv()
@@ -209,11 +281,18 @@ class DhcpServer:
                 break
             try:
                 req = self._parse(bytes(pkt.payload or b""))
-                if not req:
-                    continue
-                self._handle(req)
+                if req:
+                    self._handle(req)
             except Exception as e:
                 log.warning("erro processando DHCP: %s", e)
+            finally:
+                try:
+                    # pequena espera para nossa resposta (via socket) sair
+                    # antes da resposta do DHCP do Windows
+                    time.sleep(0.002)
+                    self._rx.send(pkt, recalculate_checksum=True)
+                except Exception as e:
+                    log.warning("erro reinjetando DHCP no stack: %s", e)
 
     def _handle(self, req: dict) -> None:
         mac = req["mac"]
@@ -225,7 +304,7 @@ class DhcpServer:
             self._send(self._reply(OFFER, req, ip, server_id))
             log.info("DHCP OFFER %s -> %s (%s)", mac, ip, req.get("hostname") or "-")
         elif mt == REQUEST:
-            requested = req["requested"] or req["ciaddr"]
+            requested = req["requested"] or (req["ciaddr"] if req["ciaddr"] != "0.0.0.0" else None)
             with self._lock:
                 owner_ip = self.leases.get(mac)
             if requested and owner_ip and requested != owner_ip:
