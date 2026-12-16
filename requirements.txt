@@ -1,0 +1,3 @@
+pydivert>=4.0.1
+dnslib>=0.9.26
+psutil>=5.9

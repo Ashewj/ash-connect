@@ -1,0 +1,17 @@
+# Estado local do serviço (banco, logs, evidências, marcadores, screenshots)
+state/
+
+# Configuração local do hotspot (SSID/senha reais; não versionar)
+ash-connect.json
+ash-connect.json.tmp
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+
+# Temporários
+*.tmp
