@@ -166,6 +166,28 @@ Endpoints do adblock: `GET /api/adblock`, `/api/adblock/lists`, `/api/adblock/ru
 `/api/adblock/add` (`{"domain": "...", "kind": "block"|"allow"}`),
 `/api/adblock/remove` e `/api/adblock/lists/remove` (`{"name": "..."}`).
 
+### Atalho “Ash Connect” na área de trabalho (1 clique)
+
+`tools\start-hotspot.ps1` + `tools\install-shortcut.ps1` criam um atalho **Ash Connect**
+que liga o hotspot sem pedir UAC a cada clique. O instalador (executar uma vez como
+Administrador) registra a tarefa agendada `AshConnect Hotspot` — usuário logado,
+privilégios máximos — e aponta o atalho para `schtasks /run /tn "AshConnect Hotspot"`.
+
+```powershell
+# instalar o atalho na área de trabalho (uma vez, como Administrador)
+powershell -ExecutionPolicy Bypass -File tools\install-shortcut.ps1
+
+# remover atalho + tarefa agendada
+powershell -ExecutionPolicy Bypass -File tools\install-shortcut.ps1 -Remove
+```
+
+Ao clicar, o `start-hotspot.ps1` verifica `GET /api/status`: se o hotspot já está no
+ar, só abre o painel `http://127.0.0.1:8777/`; se estiver parado, limpa estado antigo
+(`state/service.pid`, `ap.state`, `wfd.status`, WfdHost órfão, porta 8777), sobe
+`python -m ashconnect start` em segundo plano (saída em `state/service.out`/`.err`) e
+aguarda `running=true` antes de abrir o painel. A trilha de cada clique fica em
+`state/launcher.log`; se a primeira tentativa falhar, o script tenta subir de novo.
+
 ## Estrutura
 
 ```
